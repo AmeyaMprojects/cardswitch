@@ -1,5 +1,7 @@
 # CardSwitch
 
+[![CI](https://github.com/AmeyaMprojects/cardswitch/actions/workflows/ci.yml/badge.svg)](https://github.com/AmeyaMprojects/cardswitch/actions/workflows/ci.yml)
+
 A card payments network you can run on a laptop. Six services do the jobs of a real card network: a merchant gateway, an authorization switch, an issuer simulator, a PAN tokenization vault, a double-entry ledger and a settlement engine. They talk over HTTP and Kafka and store state in PostgreSQL and Redis.
 
 The goal is to cover the parts of payments that tend to break: duplicate charges under retries, issuers that time out halfway through a request, money that has to balance to the cent, and card numbers that should never reach most of the system.
