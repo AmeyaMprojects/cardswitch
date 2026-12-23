@@ -40,16 +40,18 @@ public class Reconciler {
         // merchant, currency and window that never reached any batch.
         Map<String, Long> held = new HashMap<>();
         jdbc.query("""
+                WITH b AS (SELECT * FROM settlement_batches WHERE batch_id = ?),
+                candidates AS (
+                    SELECT l.charge_id FROM settlement_lines l JOIN b ON l.batch_id = b.batch_id
+                    UNION
+                    SELECT c.charge_id FROM charges c JOIN b
+                      ON c.merchant_id = b.merchant_id AND c.currency = b.currency
+                     AND c.created_at >= b.window_start AND c.created_at < b.window_end
+                    WHERE NOT EXISTS (SELECT 1 FROM settlement_lines l WHERE l.charge_id = c.charge_id))
                 SELECT t.charge_id, SUM(e.amount_minor)
-                FROM ledger_transactions t
+                FROM candidates
+                JOIN ledger_transactions t ON t.charge_id = candidates.charge_id AND t.kind = 'AUTH_HOLD'
                 JOIN ledger_entries e ON e.txn_id = t.txn_id AND e.direction = 'DEBIT'
-                JOIN charges c ON c.charge_id = t.charge_id
-                JOIN settlement_batches b ON b.batch_id = ?
-                WHERE t.kind = 'AUTH_HOLD'
-                  AND (t.charge_id IN (SELECT charge_id FROM settlement_lines WHERE batch_id = b.batch_id)
-                       OR (c.merchant_id = b.merchant_id AND c.currency = b.currency
-                           AND c.created_at >= b.window_start AND c.created_at < b.window_end
-                           AND NOT EXISTS (SELECT 1 FROM settlement_lines l WHERE l.charge_id = t.charge_id)))
                 GROUP BY t.charge_id""",
                 rs -> { held.put(rs.getString(1), rs.getLong(2)); }, batchId);
 

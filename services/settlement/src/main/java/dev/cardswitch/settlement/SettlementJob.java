@@ -33,22 +33,28 @@ public class SettlementJob {
         run(false);
     }
 
-    /** Closes due batches (or all open ones if force) and returns their reconciliation. */
-    public List<Reconciler.Result> run(boolean force) {
+    /**
+     * Closes due batches (or all open ones if force), then settles every
+     * closed batch, including any an earlier run could not finish. Returns the
+     * reconciliation of each batch it settled.
+     */
+    public synchronized List<Reconciler.Result> run(boolean force) {
+        batches.dueForClose(force).forEach(batches::close);
         List<Reconciler.Result> results = new ArrayList<>();
-        for (UUID id : batches.dueForClose(force)) {
-            batches.close(id).ifPresent(batch -> results.add(settle(batch)));
+        for (UUID id : batches.unsettled()) {
+            try {
+                results.add(settle(batches.find(id).orElseThrow()));
+            } catch (RuntimeException e) {
+                // Still CLOSED, so the next run retries it. The ledger dedupes by batch ID.
+                log.error("batch {}: not settled, will retry: {}", id, e.toString());
+            }
         }
         return results;
     }
 
     private Reconciler.Result settle(BatchService.Batch batch) {
         if (batch.totalMinor() > 0) {
-            try {
-                batches.recordSettlement(batch.batchId(), ledger.postSettlement(batch));
-            } catch (RuntimeException e) {
-                log.error("batch {}: ledger settlement posting failed, will show as unsettled", batch.batchId(), e);
-            }
+            batches.recordSettlement(batch.batchId(), ledger.postSettlement(batch));
         }
         Reconciler.Result result = reconciler.reconcile(batch.batchId());
         String status = result.clean() ? "RECONCILED" : "MISMATCH";

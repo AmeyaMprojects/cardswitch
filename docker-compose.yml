@@ -38,6 +38,16 @@ services:
       interval: 5s
       retries: 20
 
+  # Issues dev mTLS certificates once, then exits.
+  certs:
+    image: alpine/openssl:3.3.2
+    entrypoint: ["/bin/sh", "/gen-certs.sh", "/certs"]
+    volumes:
+      - ./infra/tls/gen-certs.sh:/gen-certs.sh:ro
+      - vault-tls:/certs/tokenization-vault
+      - gateway-tls:/certs/gateway
+      - issuer-connector-tls:/certs/issuer-connector
+
   gateway:
     build: ./services/gateway
     environment:
@@ -45,10 +55,18 @@ services:
       DATABASE_URL: postgres://cardswitch:cardswitch@postgres:5432/cardswitch?pool_max_conns=20
       REDIS_ADDR: redis:6379
       SWITCH_URL: http://auth-switch:8081
-      VAULT_URL: http://tokenization-vault:8083
+      VAULT_URL: https://tokenization-vault:8083
       LEDGER_URL: http://ledger:8084
+      KAFKA_BOOTSTRAP: kafka:9092
+      TLS_DIR: /tls
+      # Dev-only key, like the vault's below.
+      IDEMPOTENCY_HMAC_KEY: "${IDEMPOTENCY_HMAC_KEY:-dev-only-idempotency-key-change-me-0001}"
+      RECOVER_AFTER: "${RECOVER_AFTER:-60s}"
+    volumes: ["gateway-tls:/tls:ro"]
     ports: ["8080:8080"]
     depends_on:
+      certs: { condition: service_completed_successfully }
+      kafka: { condition: service_healthy }
       postgres: { condition: service_healthy }
       redis: { condition: service_started }
       auth-switch: { condition: service_started }
@@ -60,7 +78,7 @@ services:
     environment:
       LISTEN_ADDR: ":8081"
       KAFKA_BOOTSTRAP: kafka:9092
-      ISSUER_TIMEOUT_MS: "800"
+      ISSUER_TIMEOUT_MS: "${ISSUER_TIMEOUT_MS:-800}"
       ISSUER_MAX_RETRIES: "2"
     ports: ["8081:8081"]
     depends_on:
@@ -82,8 +100,12 @@ services:
       VAULT_MASTER_KEY: "${VAULT_MASTER_KEY:-QGMVQTcei5+uW0e9JFKpHZ7FCXnlqKH6b5ALjBk43Sw=}"
       VAULT_HMAC_KEY: "${VAULT_HMAC_KEY:-VGwpV8SMlV2dV9v8q6rHZyzBCW9TUVAmuNQe2JuKfHA=}"
       DB_URL: jdbc:postgresql://postgres:5432/cardswitch
-    ports: ["8083:8083"]
+      TLS_DIR: /tls
+    volumes: ["vault-tls:/tls:ro"]
+    # 8083: API, mutual TLS only. 9083: health and metrics.
+    ports: ["8083:8083", "9083:9083"]
     depends_on:
+      certs: { condition: service_completed_successfully }
       postgres: { condition: service_healthy }
 
   ledger:
@@ -106,3 +128,35 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       kafka: { condition: service_healthy }
+
+  # curl with the vault's client certificates, for scripts/smoke.sh.
+  vault-curl:
+    image: curlimages/curl:8.10.1
+    profiles: [tools]
+    volumes:
+      - gateway-tls:/tls/gateway:ro
+      - issuer-connector-tls:/tls/issuer-connector:ro
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    profiles: [monitoring]
+    volumes: ["./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    profiles: [monitoring]
+    environment:
+      # Local dashboard: read-only without a login.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+
+volumes:
+  vault-tls:
+  gateway-tls:
+  issuer-connector-tls:

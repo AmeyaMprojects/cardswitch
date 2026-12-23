@@ -88,6 +88,17 @@ public class BatchService {
         return rows == 0 ? Optional.empty() : find(batchId);
     }
 
+    /**
+     * CLOSED batches that still need paying or reconciling, plus recent
+     * mismatches to check again: a hold or an event may simply have been late.
+     */
+    public List<UUID> unsettled() {
+        return jdbc.query("""
+                SELECT batch_id FROM settlement_batches
+                WHERE status = 'CLOSED' OR (status = 'MISMATCH' AND closed_at > now() - interval '1 day')
+                ORDER BY closed_at""", (rs, n) -> rs.getObject(1, UUID.class));
+    }
+
     public void recordSettlement(UUID batchId, UUID ledgerTxnId) {
         jdbc.update("UPDATE settlement_batches SET ledger_txn_id = ? WHERE batch_id = ?", ledgerTxnId, batchId);
     }
