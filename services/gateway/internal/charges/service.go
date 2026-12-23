@@ -1,13 +1,13 @@
 // Package charges runs the merchant charge flow: idempotency, tokenization,
-// authorization through the switch, and the ledger hold.
+// authorization through the switch, and the outbox work that follows.
 package charges
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-
 	"log"
 	"net/http"
 	"strings"
@@ -20,8 +20,11 @@ const (
 	StatusApproved = "APPROVED"
 	StatusDeclined = "DECLINED"
 	StatusPending  = "PENDING"
+	StatusReversed = "REVERSED"
 
 	codeApproved = "00"
+	// CodeIssuerUnavailable is stored for charges that recovery reversed.
+	CodeIssuerUnavailable = "91"
 )
 
 type Request struct {
@@ -70,22 +73,44 @@ type Store interface {
 	// if one already existed, in which case existing is returned.
 	BeginIdempotent(ctx context.Context, merchantID, key string, hash []byte) (existing Record, created bool, err error)
 	GetIdempotent(ctx context.Context, merchantID, key string) (rec Record, found bool, err error)
-	CompleteIdempotent(ctx context.Context, merchantID, key string, status int, body []byte) error
+	// AbortIdempotent frees a key whose request failed before the switch was called.
 	AbortIdempotent(ctx context.Context, merchantID, key string) error
+	// CreateCharge stores a PENDING charge. It fails if the key's record is
+	// gone or the key already has a charge.
 	CreateCharge(ctx context.Context, c Charge) error
-	UpdateCharge(ctx context.Context, c Charge) error
+	// FinishCharge atomically moves a charge out of PENDING, stores the
+	// response for replay and queues the follow-up work in the outbox. It
+	// returns ErrNotPending if recovery has already claimed the charge.
+	FinishCharge(ctx context.Context, c Charge, httpStatus int, body []byte, work OutboxKind) error
+	GetCharge(ctx context.Context, merchantID, chargeID string) (c Charge, found bool, err error)
 }
+
+// ErrNotPending means the charge was already finished by someone else.
+var ErrNotPending = errors.New("charge is no longer pending")
+
+// OutboxKind is the work that must follow a finished charge.
+type OutboxKind string
+
+const (
+	NoWork       OutboxKind = ""
+	WorkApproved OutboxKind = "APPROVED" // post the ledger hold, publish auth.approved
+	WorkReversal OutboxKind = "REVERSAL" // make sure the issuer released the money
+)
 
 type Charge struct {
 	ID           string
 	MerchantID   string
+	IdemKey      string
 	Token        string
+	BIN          string
+	Last4        string
 	AmountMinor  int64
 	Currency     string
 	Status       string
 	IssuerID     string
 	ResponseCode string
 	AuthCode     string
+	CreatedAt    time.Time
 }
 
 type TokenInfo struct {
@@ -113,14 +138,12 @@ type SwitchResponse struct {
 	ResponseCode string `json:"response_code"`
 	AuthCode     string `json:"auth_code,omitempty"`
 	IssuerID     string `json:"issuer_id,omitempty"`
+	// OutcomeUnknown is set with code 91 when the issuer may have approved.
+	OutcomeUnknown bool `json:"outcome_unknown,omitempty"`
 }
 
 type Switch interface {
 	Authorize(ctx context.Context, req SwitchRequest) (SwitchResponse, error)
-}
-
-type Ledger interface {
-	PostHold(ctx context.Context, c Charge) error
 }
 
 type Service struct {
@@ -128,13 +151,19 @@ type Service struct {
 	Store   Store
 	Vault   Vault
 	Switch  Switch
-	Ledger  Ledger
 	LockTTL time.Duration
 	NewID   func() string
+	// Notify, if set, is called after outbox work was queued, so it can be
+	// delivered right away instead of on the next poll.
+	Notify func()
+
+	hashKey []byte
 }
 
-func NewService(l Locker, s Store, v Vault, sw Switch, led Ledger) *Service {
-	return &Service{Locker: l, Store: s, Vault: v, Switch: sw, Ledger: led, LockTTL: 30 * time.Second, NewID: uuid.NewString}
+// NewService builds the charge service. hashKey is the secret used to
+// fingerprint requests; see requestHash.
+func NewService(l Locker, s Store, v Vault, sw Switch, hashKey []byte) *Service {
+	return &Service{Locker: l, Store: s, Vault: v, Switch: sw, LockTTL: 30 * time.Second, NewID: uuid.NewString, hashKey: hashKey}
 }
 
 // Charge handles one POST /v1/charges.
@@ -150,7 +179,7 @@ func (s *Service) Charge(ctx context.Context, idemKey string, req Request) Resul
 	if msg := validate(req); msg != "" {
 		return errorResult(http.StatusBadRequest, msg)
 	}
-	hash := requestHash(req)
+	hash := s.requestHash(req)
 	lockKey := "idem:" + req.MerchantID + ":" + idemKey
 
 	lockToken, err := s.Locker.Acquire(ctx, lockKey, s.LockTTL)
@@ -180,23 +209,19 @@ func (s *Service) Charge(ctx context.Context, idemKey string, req Request) Resul
 		return fromExisting(existing, hash)
 	}
 
-	res, retryable := s.process(ctx, req)
+	res, retryable := s.process(ctx, idemKey, req)
 	if retryable {
 		// Nothing reached the switch, so the client may safely retry with the same key.
 		if err := s.Store.AbortIdempotent(context.WithoutCancel(ctx), req.MerchantID, idemKey); err != nil {
 			log.Printf("abort idempotency record %s: %v", idemKey, err)
 		}
-		return res
-	}
-	if err := s.Store.CompleteIdempotent(context.WithoutCancel(ctx), req.MerchantID, idemKey, res.HTTPStatus, res.Body); err != nil {
-		log.Printf("store idempotent response %s: %v", idemKey, err)
 	}
 	return res
 }
 
 // process runs the charge. retryable is true when it failed before the
 // switch was called, so no money can have moved.
-func (s *Service) process(ctx context.Context, req Request) (res Result, retryable bool) {
+func (s *Service) process(ctx context.Context, idemKey string, req Request) (res Result, retryable bool) {
 	var info TokenInfo
 	var err error
 	if req.PAN != "" {
@@ -214,57 +239,101 @@ func (s *Service) process(ctx context.Context, req Request) (res Result, retryab
 	c := Charge{
 		ID:          s.NewID(),
 		MerchantID:  req.MerchantID,
+		IdemKey:     idemKey,
 		Token:       info.Token,
+		BIN:         info.BIN,
+		Last4:       info.Last4,
 		AmountMinor: req.AmountMinor,
 		Currency:    req.Currency,
 		Status:      StatusPending,
 	}
 	if err := s.Store.CreateCharge(ctx, c); err != nil {
+		log.Printf("charge %s: create failed: %v", c.ID, err)
 		return errorResult(http.StatusServiceUnavailable, "charge store unavailable"), true
 	}
+
+	// From here on money can move, so finish even if the client hangs up.
+	// The switch client has its own timeout.
+	ctx = context.WithoutCancel(ctx)
 
 	sw, err := s.Switch.Authorize(ctx, SwitchRequest{
 		ChargeID:    c.ID,
 		MerchantID:  c.MerchantID,
 		Token:       c.Token,
-		BIN:         info.BIN,
+		BIN:         c.BIN,
 		AmountMinor: c.AmountMinor,
 		Currency:    c.Currency,
 	})
 	if err != nil {
 		// The switch may have authorized before we lost the reply. Leave the
-		// charge PENDING and replay this answer; never re-send it.
+		// charge PENDING and its key in progress: retries get 409 until
+		// recovery has reversed the charge and stored the final answer.
 		log.Printf("charge %s: switch call failed: %v", c.ID, err)
-		return s.respond(http.StatusBadGateway, c, info), false
+		return ChargeResult(http.StatusBadGateway, c), false
 	}
 
+	pending := c
 	c.IssuerID, c.ResponseCode, c.AuthCode = sw.IssuerID, sw.ResponseCode, sw.AuthCode
-	status := http.StatusPaymentRequired
 	c.Status = StatusDeclined
-	if sw.ResponseCode == codeApproved {
-		c.Status = StatusApproved
-		status = http.StatusOK
-		if err := s.Ledger.PostHold(ctx, c); err != nil {
-			log.Printf("charge %s: ledger hold failed: %v", c.ID, err)
-		}
+	status, work := http.StatusPaymentRequired, NoWork
+	switch {
+	case sw.ResponseCode == codeApproved:
+		c.Status, status, work = StatusApproved, http.StatusOK, WorkApproved
+	case sw.OutcomeUnknown:
+		// The switch is already reversing in the background, but only in
+		// memory. The outbox makes the reversal survive a switch crash.
+		work = WorkReversal
 	}
-	if err := s.Store.UpdateCharge(context.WithoutCancel(ctx), c); err != nil {
-		log.Printf("charge %s: update failed: %v", c.ID, err)
+
+	res = ChargeResult(status, c)
+	if err := s.Store.FinishCharge(ctx, c, res.HTTPStatus, res.Body, work); err != nil {
+		// Not recorded means not approved: telling the merchant "approved"
+		// now would be wrong, because recovery will reverse this charge.
+		log.Printf("charge %s: finish failed: %v", c.ID, err)
+		return ChargeResult(http.StatusBadGateway, pending), false
 	}
-	return s.respond(status, c, info), false
+	if work != NoWork && s.Notify != nil {
+		s.Notify()
+	}
+	return res, false
 }
 
-func (s *Service) respond(status int, c Charge, info TokenInfo) Result {
+// ChargeResult renders c the way POST /v1/charges returns it.
+func ChargeResult(status int, c Charge) Result {
 	body, _ := json.Marshal(Response{
 		ChargeID:     c.ID,
 		Status:       c.Status,
 		ResponseCode: c.ResponseCode,
-		Token:        info.Token,
-		Last4:        info.Last4,
+		Token:        c.Token,
+		Last4:        c.Last4,
 		AmountMinor:  c.AmountMinor,
 		Currency:     c.Currency,
 	})
 	return Result{HTTPStatus: status, Body: body}
+}
+
+// Get returns one of the merchant's charges, so a client that got a 502 can
+// find out how the charge ended.
+func (s *Service) Get(ctx context.Context, merchantID, chargeID string) Result {
+	if merchantID == "" {
+		return errorResult(http.StatusBadRequest, "merchant_id is required")
+	}
+	if _, err := uuid.Parse(chargeID); err != nil {
+		return notFound()
+	}
+	c, found, err := s.Store.GetCharge(ctx, merchantID, chargeID)
+	if err != nil {
+		return errorResult(http.StatusServiceUnavailable, "charge store unavailable")
+	}
+	if !found {
+		return notFound()
+	}
+	return ChargeResult(http.StatusOK, c)
+}
+
+func notFound() Result {
+	body, _ := json.Marshal(map[string]string{"error": "no such charge"})
+	return Result{HTTPStatus: http.StatusNotFound, Body: body}
 }
 
 func fromExisting(rec Record, hash []byte) Result {
@@ -296,10 +365,13 @@ func validate(r Request) string {
 
 // requestHash fingerprints the request so a reused key with a different body
 // is caught. Struct field order is fixed, so json.Marshal is deterministic.
-func requestHash(r Request) []byte {
+// The request can contain a PAN, and PANs are few enough to guess, so this is
+// a keyed HMAC: a plain hash in the database could be brute-forced.
+func (s *Service) requestHash(r Request) []byte {
 	b, _ := json.Marshal(r)
-	sum := sha256.Sum256(b)
-	return sum[:]
+	mac := hmac.New(sha256.New, s.hashKey)
+	mac.Write(b)
+	return mac.Sum(nil)
 }
 
 func errorResult(status int, msg string) Result {

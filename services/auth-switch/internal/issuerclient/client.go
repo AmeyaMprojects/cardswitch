@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -155,7 +156,12 @@ func (c *Client) post(ctx context.Context, url string, in, out any) error {
 	if err != nil {
 		return classify(0, err)
 	}
-	defer resp.Body.Close()
+	// Read to EOF before closing, or Go drops the connection instead of
+	// reusing it, and every call pays for a new connection.
+	defer func() {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}()
 	if err := classify(resp.StatusCode, nil); err != nil {
 		return err
 	}
@@ -175,6 +181,17 @@ func (c *Client) breakerFor(issuerID string) *breaker.Breaker {
 		c.breakers[issuerID] = b
 	}
 	return b
+}
+
+// BreakerStates returns each known issuer's breaker state.
+func (c *Client) BreakerStates() map[string]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	states := make(map[string]string, len(c.breakers))
+	for id, b := range c.breakers {
+		states[id] = b.State()
+	}
+	return states
 }
 
 // call runs one attempt through the issuer's breaker. Only issuer-health

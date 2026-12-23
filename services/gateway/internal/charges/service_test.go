@@ -17,7 +17,10 @@ type fakeStore struct {
 	mu      sync.Mutex
 	recs    map[idemKey]Record
 	charges map[string]Charge
+	work    []OutboxKind
 	err     error
+
+	finishErr error
 }
 
 func newFakeStore() *fakeStore {
@@ -44,15 +47,6 @@ func (f *fakeStore) GetIdempotent(_ context.Context, m, k string) (Record, bool,
 	return r, ok, f.err
 }
 
-func (f *fakeStore) CompleteIdempotent(_ context.Context, m, k string, status int, body []byte) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	r := f.recs[idemKey{m, k}]
-	r.Status, r.Body = status, body
-	f.recs[idemKey{m, k}] = r
-	return nil
-}
-
 func (f *fakeStore) AbortIdempotent(_ context.Context, m, k string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -67,11 +61,27 @@ func (f *fakeStore) CreateCharge(_ context.Context, c Charge) error {
 	return nil
 }
 
-func (f *fakeStore) UpdateCharge(_ context.Context, c Charge) error {
+func (f *fakeStore) FinishCharge(_ context.Context, c Charge, status int, body []byte, work OutboxKind) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.finishErr != nil {
+		return f.finishErr
+	}
 	f.charges[c.ID] = c
+	r := f.recs[idemKey{c.MerchantID, c.IdemKey}]
+	r.Status, r.Body = status, body
+	f.recs[idemKey{c.MerchantID, c.IdemKey}] = r
+	if work != NoWork {
+		f.work = append(f.work, work)
+	}
 	return nil
+}
+
+func (f *fakeStore) GetCharge(_ context.Context, m, id string) (Charge, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.charges[id]
+	return c, ok && c.MerchantID == m, f.err
 }
 
 type fakeLocker struct {
@@ -123,31 +133,23 @@ type fakeSwitch struct {
 	code  string
 	err   error
 	gate  chan struct{} // if set, Authorize waits on it
+
+	unknown bool
+	ctxErr  error // the context's error when Authorize was called
 }
 
-func (f *fakeSwitch) Authorize(_ context.Context, req SwitchRequest) (SwitchResponse, error) {
+func (f *fakeSwitch) Authorize(ctx context.Context, req SwitchRequest) (SwitchResponse, error) {
 	if f.gate != nil {
 		<-f.gate
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	f.ctxErr = ctx.Err()
 	if f.err != nil {
 		return SwitchResponse{}, f.err
 	}
-	return SwitchResponse{ChargeID: req.ChargeID, ResponseCode: f.code, AuthCode: "123456", IssuerID: "issuer-a"}, nil
-}
-
-type fakeLedger struct {
-	mu    sync.Mutex
-	holds []Charge
-}
-
-func (f *fakeLedger) PostHold(_ context.Context, c Charge) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.holds = append(f.holds, c)
-	return nil
+	return SwitchResponse{ChargeID: req.ChargeID, ResponseCode: f.code, AuthCode: "123456", IssuerID: "issuer-a", OutcomeUnknown: f.unknown}, nil
 }
 
 type rig struct {
@@ -155,13 +157,12 @@ type rig struct {
 	store  *fakeStore
 	locker *fakeLocker
 	sw     *fakeSwitch
-	ledger *fakeLedger
 }
 
 func newRig(code string) *rig {
-	r := &rig{store: newFakeStore(), locker: &fakeLocker{}, sw: &fakeSwitch{code: code}, ledger: &fakeLedger{}}
+	r := &rig{store: newFakeStore(), locker: &fakeLocker{}, sw: &fakeSwitch{code: code}}
 	n := 0
-	r.svc = NewService(r.locker, r.store, fakeVault{}, r.sw, r.ledger)
+	r.svc = NewService(r.locker, r.store, fakeVault{}, r.sw, []byte("test-key"))
 	r.svc.NewID = func() string { n++; return fmt.Sprintf("ch_%d", n) }
 	return r
 }
@@ -190,22 +191,22 @@ func TestApprovedCharge(t *testing.T) {
 	if body.Token == "" || body.Token == good.PAN {
 		t.Fatal("response must carry the token, never the PAN")
 	}
-	if len(r.ledger.holds) != 1 || r.ledger.holds[0].IssuerID != "issuer-a" {
-		t.Fatalf("ledger holds = %+v, want one hold for issuer-a", r.ledger.holds)
+	if len(r.store.work) != 1 || r.store.work[0] != WorkApproved {
+		t.Fatalf("outbox = %v, want one APPROVED item", r.store.work)
 	}
-	if c := r.store.charges["ch_1"]; c.Status != StatusApproved || c.AuthCode != "123456" {
+	if c := r.store.charges["ch_1"]; c.Status != StatusApproved || c.AuthCode != "123456" || c.IssuerID != "issuer-a" {
 		t.Fatalf("stored charge = %+v", c)
 	}
 }
 
-func TestDeclinedChargeSkipsLedger(t *testing.T) {
+func TestDeclinedChargeQueuesNoWork(t *testing.T) {
 	r := newRig("51")
 	res := r.svc.Charge(context.Background(), "k1", good)
 	if res.HTTPStatus != http.StatusPaymentRequired || decode(t, res).ResponseCode != "51" {
 		t.Fatalf("status = %d body = %s, want 402 with code 51", res.HTTPStatus, res.Body)
 	}
-	if len(r.ledger.holds) != 0 {
-		t.Fatal("a decline must not post a ledger hold")
+	if len(r.store.work) != 0 {
+		t.Fatal("a decline must not queue a ledger hold")
 	}
 }
 
@@ -219,8 +220,8 @@ func TestRetryReplaysStoredResponse(t *testing.T) {
 	if !second.Replayed {
 		t.Fatal("second response should be marked as replayed")
 	}
-	if r.sw.calls != 1 || len(r.ledger.holds) != 1 {
-		t.Fatalf("switch calls = %d, holds = %d, want 1 and 1", r.sw.calls, len(r.ledger.holds))
+	if r.sw.calls != 1 || len(r.store.work) != 1 {
+		t.Fatalf("switch calls = %d, outbox items = %d, want 1 and 1", r.sw.calls, len(r.store.work))
 	}
 }
 
@@ -329,8 +330,61 @@ func TestSwitchFailureIsNotRetried(t *testing.T) {
 	}
 	r.sw.err = nil
 	second := r.svc.Charge(context.Background(), "k1", good)
-	if !second.Replayed || r.sw.calls != 1 {
-		t.Fatalf("retry after an ambiguous switch failure must replay, not re-send (calls=%d)", r.sw.calls)
+	if second.HTTPStatus != http.StatusConflict || r.sw.calls != 1 {
+		t.Fatalf("status = %d, calls = %d; until recovery decides, a retry must get 409 and not re-send", second.HTTPStatus, r.sw.calls)
+	}
+}
+
+func TestUnknownOutcomeQueuesReversal(t *testing.T) {
+	r := newRig("91")
+	r.sw.unknown = true
+	if res := r.svc.Charge(context.Background(), "k1", good); res.HTTPStatus != http.StatusPaymentRequired {
+		t.Fatalf("status = %d, want 402", res.HTTPStatus)
+	}
+	if len(r.store.work) != 1 || r.store.work[0] != WorkReversal {
+		t.Fatalf("outbox = %v, want one REVERSAL item", r.store.work)
+	}
+}
+
+func TestUnrecordedApprovalIsNotReportedAsApproved(t *testing.T) {
+	r := newRig("00")
+	r.store.finishErr = ErrNotPending
+	res := r.svc.Charge(context.Background(), "k1", good)
+	if res.HTTPStatus != http.StatusBadGateway || decode(t, res).Status != StatusPending {
+		t.Fatalf("status = %d body = %s, want 502 PENDING: recovery will reverse this charge", res.HTTPStatus, res.Body)
+	}
+}
+
+func TestClientHangUpDoesNotAbortAuthorization(t *testing.T) {
+	r := newRig("00")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the fakes ignore ctx, so the request still reaches the switch
+	r.svc.Charge(ctx, "k1", good)
+	if r.sw.calls != 1 || r.sw.ctxErr != nil {
+		t.Fatalf("calls = %d, switch ctx err = %v; want a live context", r.sw.calls, r.sw.ctxErr)
+	}
+}
+
+func TestRequestHashIsKeyed(t *testing.T) {
+	a := NewService(nil, nil, nil, nil, []byte("key-a")).requestHash(good)
+	b := NewService(nil, nil, nil, nil, []byte("key-b")).requestHash(good)
+	if string(a) == string(b) {
+		t.Fatal("the hash must depend on the secret, or a PAN could be brute-forced from it")
+	}
+}
+
+func TestGetIsScopedToMerchant(t *testing.T) {
+	r := newRig("00")
+	const id = "7b1e2c5e-7a0e-4a51-9d62-0f4f3f1f9f10"
+	r.svc.NewID = func() string { return id }
+	r.svc.Charge(context.Background(), "k1", good)
+	if res := r.svc.Get(context.Background(), "m_1", id); res.HTTPStatus != http.StatusOK || decode(t, res).Status != StatusApproved {
+		t.Fatalf("status = %d body = %s", res.HTTPStatus, res.Body)
+	}
+	for _, c := range [][2]string{{"m_2", id}, {"m_1", "not-a-uuid"}} {
+		if res := r.svc.Get(context.Background(), c[0], c[1]); res.HTTPStatus != http.StatusNotFound {
+			t.Fatalf("Get(%s, %s) = %d, want 404", c[0], c[1], res.HTTPStatus)
+		}
 	}
 }
 

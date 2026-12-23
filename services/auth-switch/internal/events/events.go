@@ -1,5 +1,5 @@
-// Package events publishes authorization events for downstream services
-// (settlement, ledger, analytics). Events are keyed by merchant ID so all of
+// Package events publishes reversal events for downstream services. Approvals
+// are published by the gateway, which records them durably first. Events are keyed by merchant ID so all of
 // one merchant's events land on the same Kafka partition, in order.
 package events
 
@@ -10,13 +10,13 @@ import (
 )
 
 const (
-	TopicApproved = "auth.approved"
 	TopicReversed = "auth.reversed"
 )
 
 // Reasons a charge is reversed.
 const (
-	ReasonIssuerTimeout = "ISSUER_TIMEOUT"
+	ReasonIssuerTimeout  = "ISSUER_TIMEOUT"
+	ReasonGatewayRequest = "GATEWAY_REQUEST" // the gateway never recorded an outcome
 )
 
 type AuthEvent struct {
@@ -45,10 +45,6 @@ type Emitter struct {
 
 func NewEmitter(pub Publisher) *Emitter {
 	return &Emitter{pub: pub, now: time.Now}
-}
-
-func (e *Emitter) Approved(ctx context.Context, ev AuthEvent) error {
-	return e.publish(ctx, TopicApproved, ev)
 }
 
 func (e *Emitter) Reversed(ctx context.Context, ev AuthEvent) error {

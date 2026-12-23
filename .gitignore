@@ -6,3 +6,7 @@ bin/
 .idea/
 .vscode/
 .DS_Store
+# Go binaries built inside a service directory
+/services/gateway/gateway
+/services/auth-switch/auth-switch
+/services/issuer-sim/issuer-sim

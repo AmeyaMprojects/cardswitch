@@ -28,6 +28,8 @@ type Reverser struct {
 	publishTimeout time.Duration // how long to wait for Kafka
 	reverseTimeout time.Duration // how long to keep retrying the issuer
 	wg             sync.WaitGroup
+
+	Observe func(err error) // optional: called with each issuer reversal's result
 }
 
 func New(issuer IssuerReverser, ev EventPublisher, publishTimeout, reverseTimeout time.Duration) *Reverser {
@@ -44,7 +46,11 @@ func (r *Reverser) Reverse(ev events.AuthEvent, route routing.Route) error {
 		defer r.wg.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), r.reverseTimeout)
 		defer cancel()
-		if err := r.issuer.Reverse(ctx, route, ev.ChargeID); err != nil {
+		err := r.issuer.Reverse(ctx, route, ev.ChargeID)
+		if r.Observe != nil {
+			r.Observe(err)
+		}
+		if err != nil {
 			log.Printf("reversal of %s at %s failed: %v", ev.ChargeID, route.IssuerID, err)
 		}
 	}()

@@ -17,6 +17,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
 	"github.com/AmeyaMprojects/cardswitch/services/auth-switch/internal/events"
 	"github.com/AmeyaMprojects/cardswitch/services/auth-switch/internal/issuerclient"
 	"github.com/AmeyaMprojects/cardswitch/services/auth-switch/internal/reversal"
@@ -32,6 +35,9 @@ const (
 type authorizeResponse struct {
 	issuerclient.AuthResponse
 	IssuerID string `json:"issuer_id,omitempty"`
+	// OutcomeUnknown tells the gateway the issuer may have approved, so it
+	// must keep asking for a reversal until one is acknowledged.
+	OutcomeUnknown bool `json:"outcome_unknown,omitempty"`
 }
 
 type authorizeRequest struct {
@@ -55,6 +61,8 @@ func main() {
 	reverser := reversal.New(client, emitter,
 		envMillis("EVENT_PUBLISH_TIMEOUT_MS", 2000),
 		envMillis("REVERSAL_TIMEOUT_MS", 5*60*1000))
+
+	reverser.Observe = countReversal
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
@@ -81,9 +89,11 @@ func main() {
 		}
 
 		resp, err := client.Authorize(r.Context(), route, req.AuthRequest)
+		authorizations.WithLabelValues(route.IssuerID, outcome(resp, err)).Inc()
 		if err != nil {
 			log.Printf("charge %s to %s failed: %v", req.ChargeID, route.IssuerID, err)
-			if errors.Is(err, issuerclient.ErrUnknownOutcome) {
+			unknown := errors.Is(err, issuerclient.ErrUnknownOutcome)
+			if unknown {
 				ev.Reason = events.ReasonIssuerTimeout
 				if err := reverser.Reverse(ev, route); err != nil {
 					log.Printf("charge %s: reversal event not published: %v", req.ChargeID, err)
@@ -93,20 +103,50 @@ func main() {
 			json.NewEncoder(w).Encode(authorizeResponse{
 				AuthResponse: issuerclient.AuthResponse{ChargeID: req.ChargeID, ResponseCode: codeIssuerUnavailable},
 				IssuerID:     route.IssuerID,
+
+				OutcomeUnknown: unknown,
 			})
 			return
 		}
 
-		if resp.ResponseCode == "00" {
-			ev.ResponseCode, ev.AuthCode = resp.ResponseCode, resp.AuthCode
-			if err := emitter.Approved(r.Context(), ev); err != nil {
-				log.Printf("charge %s: approval event not published: %v", req.ChargeID, err)
-			}
-		}
 		json.NewEncoder(w).Encode(authorizeResponse{AuthResponse: resp, IssuerID: route.IssuerID})
 	})
 
-	srv := &http.Server{Addr: getenv("LISTEN_ADDR", ":8081"), Handler: mux}
+	// Reverse a charge on the gateway's request. 200 means the issuer
+	// acknowledged; anything else means ask again.
+	mux.HandleFunc("POST /v1/reverse", func(w http.ResponseWriter, r *http.Request) {
+		var req authorizeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChargeID == "" {
+			http.Error(w, "charge_id is required", http.StatusBadRequest)
+			return
+		}
+		route, ok := table.Lookup(req.BIN)
+		if !ok {
+			w.WriteHeader(http.StatusOK) // never routed, so there is nothing to reverse
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		err := client.Reverse(ctx, route, req.ChargeID)
+		countReversal(err)
+		if err != nil {
+			log.Printf("reversal of %s at %s failed: %v", req.ChargeID, route.IssuerID, err)
+			http.Error(w, "issuer did not acknowledge the reversal", http.StatusBadGateway)
+			return
+		}
+		// Settlement never saw this charge approved; the event is for audit.
+		if err := emitter.Reversed(ctx, events.AuthEvent{
+			ChargeID: req.ChargeID, MerchantID: req.MerchantID, Token: req.Token, IssuerID: route.IssuerID,
+			AmountMinor: req.AmountMinor, Currency: req.Currency, Reason: events.ReasonGatewayRequest,
+		}); err != nil {
+			log.Printf("charge %s: reversal event not published: %v", req.ChargeID, err)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	prometheus.MustRegister(breakerCollector{client})
+	mux.Handle("GET /metrics", promhttp.Handler())
+
+	srv := &http.Server{Addr: getenv("LISTEN_ADDR", ":8081"), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Printf("auth-switch listening on %s", srv.Addr)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

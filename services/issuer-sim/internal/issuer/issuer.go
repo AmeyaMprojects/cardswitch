@@ -196,5 +196,10 @@ func (i *Issuer) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(i.Reverse(req.ChargeID))
 	})
+	// Test hook: a real issuer would not expose balances to the network.
+	mux.HandleFunc("GET /v1/accounts/{token}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]int64{"available_minor": i.Available(r.PathValue("token"))})
+	})
 	return mux
 }

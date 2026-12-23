@@ -36,24 +36,16 @@ func newTestEmitter() (*Emitter, *fakePublisher) {
 
 var ev = AuthEvent{ChargeID: "c1", MerchantID: "m_42", Token: "tok_a", IssuerID: "issuer-a", AmountMinor: 1999, Currency: "USD"}
 
-func TestEmitterTopicsAndKey(t *testing.T) {
+func TestEmitterTopicAndKey(t *testing.T) {
 	e, pub := newTestEmitter()
-	if err := e.Approved(context.Background(), ev); err != nil {
-		t.Fatal(err)
-	}
 	if err := e.Reversed(context.Background(), ev); err != nil {
 		t.Fatal(err)
 	}
-	if len(pub.msgs) != 2 {
-		t.Fatalf("published %d messages, want 2", len(pub.msgs))
+	if len(pub.msgs) != 1 || pub.msgs[0].topic != TopicReversed {
+		t.Fatalf("published %+v, want one message on %s", pub.msgs, TopicReversed)
 	}
-	if pub.msgs[0].topic != TopicApproved || pub.msgs[1].topic != TopicReversed {
-		t.Fatalf("topics = %q, %q", pub.msgs[0].topic, pub.msgs[1].topic)
-	}
-	for _, m := range pub.msgs {
-		if m.key != "m_42" {
-			t.Fatalf("key = %q, want merchant ID m_42 so a merchant's events stay in order", m.key)
-		}
+	if pub.msgs[0].key != "m_42" {
+		t.Fatalf("key = %q, want merchant ID m_42 so a merchant's events stay in order", pub.msgs[0].key)
 	}
 }
 
@@ -78,7 +70,7 @@ func TestEmitterKeepsGivenTime(t *testing.T) {
 	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	withTime := ev
 	withTime.OccurredAt = when
-	e.Approved(context.Background(), withTime)
+	e.Reversed(context.Background(), withTime)
 	var got AuthEvent
 	json.Unmarshal(pub.msgs[0].value, &got)
 	if !got.OccurredAt.Equal(when) {
@@ -89,7 +81,7 @@ func TestEmitterKeepsGivenTime(t *testing.T) {
 func TestEmitterReturnsPublishError(t *testing.T) {
 	e, pub := newTestEmitter()
 	pub.err = errors.New("broker down")
-	if err := e.Approved(context.Background(), ev); !errors.Is(err, pub.err) {
+	if err := e.Reversed(context.Background(), ev); !errors.Is(err, pub.err) {
 		t.Fatalf("err = %v, want the publisher's error", err)
 	}
 }
