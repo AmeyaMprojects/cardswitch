@@ -21,6 +21,15 @@ case "${1:-}" in
     docker compose exec -T postgres psql -U cardswitch -c \
       "SELECT txn_id, SUM(CASE direction WHEN 'DEBIT' THEN amount_minor ELSE -amount_minor END) AS diff
        FROM ledger_entries GROUP BY 1 HAVING SUM(CASE direction WHEN 'DEBIT' THEN amount_minor ELSE -amount_minor END) <> 0;" ;;
+  check-stuck)
+    echo "charges with no final status, and undelivered outbox work (want 0 and 0 once traffic stops):"
+    docker compose exec -T postgres psql -U cardswitch -c \
+      "SELECT (SELECT count(*) FROM charges WHERE status IN ('PENDING','REVERSING')) AS unfinished_charges,
+              (SELECT count(*) FROM outbox WHERE delivered_at IS NULL) AS undelivered;"
+    echo "approved charges without a ledger hold (want 0 rows):"
+    docker compose exec -T postgres psql -U cardswitch -c \
+      "SELECT c.charge_id FROM charges c WHERE c.status = 'APPROVED'
+       AND NOT EXISTS (SELECT 1 FROM ledger_transactions t WHERE t.charge_id = c.charge_id AND t.kind = 'AUTH_HOLD') LIMIT 20;" ;;
   *)
-    echo "usage: $0 {issuer-crash|issuer-restore|issuer-slow [ms]|issuer-flaky [rate]|check-ledger}"; exit 1 ;;
+    echo "usage: $0 {issuer-crash|issuer-restore|issuer-slow [ms]|issuer-flaky [rate]|check-ledger|check-stuck}"; exit 1 ;;
 esac

@@ -4,6 +4,7 @@ import { uuidv4 } from 'https://jslib.k6.io/k6-utils/1.4.0/index.js';
 
 // RATE (requests/s) and DURATION are overridable: k6 run -e RATE=200 -e DURATION=1m
 export const options = {
+  summaryTrendStats: ['med', 'p(95)', 'p(99)', 'max'],
   scenarios: {
     steady: {
       executor: 'constant-arrival-rate',

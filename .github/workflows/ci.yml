@@ -43,3 +43,29 @@ jobs:
           cache: maven
           cache-dependency-path: services/${{ matrix.service }}/pom.xml
       - run: mvn -q -B test
+
+  integration:
+    name: Integration · PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/integration.sh
+
+  e2e:
+    name: End to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build
+      - name: Wait for the Java services
+        run: |
+          for port in 9083 8084 8085; do
+            curl -sf --retry 60 --retry-delay 2 --retry-all-errors "localhost:$port/actuator/health"
+          done
+      - run: ./scripts/smoke.sh
+      - run: ./scripts/recovery.sh
+      - run: ./scripts/chaos.sh check-ledger
+      - if: failure()
+        run: docker compose logs --tail 100

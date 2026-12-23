@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: go
+    static_configs:
+      - targets: ["gateway:8080", "auth-switch:8081"]
+  - job_name: java
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["tokenization-vault:9083", "ledger:8084", "settlement:8085"]
